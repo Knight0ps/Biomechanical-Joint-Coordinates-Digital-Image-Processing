@@ -9,6 +9,18 @@ from typing import Any
 import numpy as np
 
 
+def _skew(v: np.ndarray) -> np.ndarray:
+    """Return the (3, 3) skew-symmetric cross-product matrix [v]_x."""
+    return np.array(
+        [
+            [0.0, -v[2], v[1]],
+            [v[2], 0.0, -v[0]],
+            [-v[1], v[0], 0.0],
+        ],
+        dtype=np.float64,
+    )
+
+
 @dataclass
 class CameraModel:
     """Pinhole camera parameterized by intrinsics K and world-to-camera extrinsics (R, t)."""
@@ -66,6 +78,56 @@ class StereoRig:
 
     cam1: CameraModel
     cam2: CameraModel
+
+    @property
+    def F(self) -> np.ndarray:
+        """Compute the Frobenius-normalized (3, 3) fundamental matrix F satisfying x2_h.T @ F @ x1_h = 0."""
+        r_21 = self.cam2.R @ self.cam1.R.T
+        t_21 = self.cam2.t - r_21 @ self.cam1.t
+        essential = _skew(t_21) @ r_21
+        k1_inv = np.linalg.inv(self.cam1.K)
+        k2_inv = np.linalg.inv(self.cam2.K)
+        fundamental = k2_inv.T @ essential @ k1_inv
+        f_norm = float(np.linalg.norm(fundamental, ord="fro"))
+        if f_norm < 1e-15:
+            raise ValueError("Degenerate stereo rig with zero baseline.")
+        return fundamental / f_norm
+
+    def epipolar_line_in_cam2(self, pt_cam1: np.ndarray | tuple[float, float]) -> np.ndarray:
+        """Return normalized line [a, b, c] with hypot(a, b) == 1 in cam2 induced by pt_cam1."""
+        uv1 = np.asarray(pt_cam1, dtype=np.float64)
+        if uv1.shape != (2,):
+            raise ValueError(f"pt_cam1 must have shape (2,), got {uv1.shape}.")
+        x1_h = np.array([uv1[0], uv1[1], 1.0], dtype=np.float64)
+        line = self.F @ x1_h
+        ab_norm = math.hypot(float(line[0]), float(line[1]))
+        if ab_norm < 1e-15:
+            raise ValueError("Point coincides with epipole; epipolar line is undefined.")
+        return line / ab_norm
+
+    def epipolar_line_in_cam1(self, pt_cam2: np.ndarray | tuple[float, float]) -> np.ndarray:
+        """Return normalized line [a, b, c] with hypot(a, b) == 1 in cam1 induced by pt_cam2."""
+        uv2 = np.asarray(pt_cam2, dtype=np.float64)
+        if uv2.shape != (2,):
+            raise ValueError(f"pt_cam2 must have shape (2,), got {uv2.shape}.")
+        x2_h = np.array([uv2[0], uv2[1], 1.0], dtype=np.float64)
+        line = self.F.T @ x2_h
+        ab_norm = math.hypot(float(line[0]), float(line[1]))
+        if ab_norm < 1e-15:
+            raise ValueError("Point coincides with epipole; epipolar line is undefined.")
+        return line / ab_norm
+
+    def symmetric_epipolar_distance(self, pt1: np.ndarray, pt2: np.ndarray) -> float:
+        """Return mean perpendicular point-to-epipolar-line distance in pixels across both views."""
+        uv1 = np.asarray(pt1, dtype=np.float64)
+        uv2 = np.asarray(pt2, dtype=np.float64)
+        if uv1.shape != (2,) or uv2.shape != (2,):
+            raise ValueError("pt1 and pt2 must both have shape (2,).")
+        l2 = self.epipolar_line_in_cam2(uv1)
+        l1 = self.epipolar_line_in_cam1(uv2)
+        d2 = abs(float(l2[0] * uv2[0] + l2[1] * uv2[1] + l2[2]))
+        d1 = abs(float(l1[0] * uv1[0] + l1[1] * uv1[1] + l1[2]))
+        return 0.5 * (d1 + d2)
 
 
 def look_at_extrinsics(

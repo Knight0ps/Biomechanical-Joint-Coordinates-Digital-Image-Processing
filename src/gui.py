@@ -342,6 +342,7 @@ class BiomechanicalApp:
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.bind("<Destroy>", self._on_root_destroy)
+        self._bind_keyboard_shortcuts()
         self.reconstruct_sequence("squat", num_frames=DEFAULT_NUM_FRAMES)
 
     def _init_state(self) -> None:
@@ -769,6 +770,31 @@ class BiomechanicalApp:
             raise ValueError(f"Unknown view stage '{stage_name}'. Expected one of {VIEW_STAGES}.")
         self.stage_var.set(resolved)
         self.refresh_all_views()
+
+    def _bind_keyboard_shortcuts(self) -> None:
+        """Bind Left/Right frame stepping and Spacebar playback toggle on main window."""
+        self.root.bind("<Left>", self._on_key_left)
+        self.root.bind("<Right>", self._on_key_right)
+        self.root.bind("<space>", self._on_key_space)
+
+    @staticmethod
+    def _is_text_input_widget(widget: Any) -> bool:
+        if widget is None:
+            return False
+        cls_name = str(widget.winfo_class())
+        return cls_name in {"Entry", "TEntry", "Spinbox", "TSpinbox", "TCombobox"}
+
+    def _on_key_left(self, event: Any) -> None:
+        if not self._is_text_input_widget(getattr(event, "widget", None)):
+            self.step_frame(-1)
+
+    def _on_key_right(self, event: Any) -> None:
+        if not self._is_text_input_widget(getattr(event, "widget", None)):
+            self.step_frame(1)
+
+    def _on_key_space(self, event: Any) -> None:
+        if not self._is_text_input_widget(getattr(event, "widget", None)):
+            self.toggle_playback()
 
     def toggle_playback(self) -> None:
         """Start or pause 30 FPS motion sequence playback."""

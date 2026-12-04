@@ -1,0 +1,50 @@
+name: Build Windows Executable
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11 (x64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          architecture: "x64"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run test suite
+        run: pytest -v
+
+      - name: Build standalone Windows executable
+        run: python build_exe.py
+
+      - name: Verify executable output
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist/BiomechanicalJoint3D.exe")) {
+            Write-Error "Executable dist/BiomechanicalJoint3D.exe was not generated."
+            exit 1
+          }
+          Get-Item "dist/BiomechanicalJoint3D.exe" | Select-Object Name, Length
+
+      - name: Upload Windows executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BiomechanicalJoint3D-windows-x64
+          path: dist/BiomechanicalJoint3D.exe
+          if-no-files-found: error

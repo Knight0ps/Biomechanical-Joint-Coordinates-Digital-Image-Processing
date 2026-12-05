@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-from typing import Any
+from typing import Any, cast
 
 
 def _configure_runtime_environment() -> None:
@@ -111,10 +111,16 @@ def resource_path(rel_path: str) -> Path:
 
 @dataclass
 class FrameRecord:
-    """Stereo images, 2D detections, matched markers, and raw 3D joints for one frame."""
+    """Stereo images, cached masks, 2D detections, matched markers, and raw 3D joints."""
 
     cam1_bgr: np.ndarray
     cam2_bgr: np.ndarray
+    annotated_cam1: np.ndarray
+    annotated_cam2: np.ndarray
+    hsv_mask_cam1: np.ndarray
+    hsv_mask_cam2: np.ndarray
+    cleaned_mask_cam1: np.ndarray
+    cleaned_mask_cam2: np.ndarray
     detections_cam1: list[dict[str, Any]]
     detections_cam2: list[dict[str, Any]]
     matched_markers: list[dict[str, Any]]
@@ -343,6 +349,9 @@ class BiomechanicalApp:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.bind("<Destroy>", self._on_root_destroy)
         self._bind_keyboard_shortcuts()
+        if str(self.root.state()) != "withdrawn":
+            self.status_var.set("Initializing stereo capture volume and 3D sequence...")
+            self.root.update_idletasks()
         self.reconstruct_sequence("squat", num_frames=DEFAULT_NUM_FRAMES)
 
     def _init_state(self) -> None:
@@ -366,12 +375,16 @@ class BiomechanicalApp:
         self.is_playing: bool = False
         self._play_after_id: str | None = None
         self._resize_after_id: str | None = None
+        self._slider_after_id: str | None = None
         self._closed: bool = False
         self._view_initialized: bool = False
         self._updating_slider: bool = False
 
         self._photo_cam1: ImageTk.PhotoImage | None = None
         self._photo_cam2: ImageTk.PhotoImage | None = None
+        self._canvas_img_ids: dict[int, int | None] = {1: None, 2: None}
+        self._tree_row_names: list[str] = []
+        self._tree_row_ids: dict[str, str] = {}
         self._transforms: dict[int, CanvasTransform] = {1: CanvasTransform(), 2: CanvasTransform()}
         self._last_canvas_sizes: dict[int, tuple[int, int]] = {1: (0, 0), 2: (0, 0)}
 
@@ -580,14 +593,15 @@ class BiomechanicalApp:
         ).pack(side=tk.LEFT)
         ttk.Label(top_opts, text="Drag 3D plot to rotate view", foreground="#475569").pack(side=tk.RIGHT)
 
-        self.figure = Figure(figsize=(5.6, 6.2), dpi=100, facecolor="#f8fafc")
+        self.figure = Figure(figsize=(5.4, 5.8), dpi=88, facecolor="#f8fafc")
         gs = self.figure.add_gridspec(2, 1, height_ratios=[1.55, 1.0], hspace=0.28, left=0.11, right=0.96, top=0.96, bottom=0.08)
-        self.ax3d = self.figure.add_subplot(gs[0], projection="3d")
+        self.ax3d: Axes3D = cast(Axes3D, self.figure.add_subplot(gs[0], projection="3d"))
         self.ax2d = self.figure.add_subplot(gs[1])
 
         self.mpl_canvas = FigureCanvasTkAgg(self.figure, master=col)
         self.mpl_canvas.get_tk_widget().pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         self.ax3d.mouse_init()
+        self._init_plot_artists()
 
     def _build_right_metrics_column(self, parent: ttk.Frame) -> None:
         """Build summary accuracy/angle metrics panel and 15-joint + CoM coordinate Treeview."""
@@ -692,6 +706,12 @@ class BiomechanicalApp:
                 FrameRecord(
                     cam1_bgr=img1,
                     cam2_bgr=img2,
+                    annotated_cam1=det1.annotated_bgr,
+                    annotated_cam2=det2.annotated_bgr,
+                    hsv_mask_cam1=det1.hsv_mask,
+                    hsv_mask_cam2=det2.hsv_mask,
+                    cleaned_mask_cam1=det1.cleaned_mask,
+                    cleaned_mask_cam2=det2.cleaned_mask,
                     detections_cam1=det1.detections,
                     detections_cam2=det2.detections,
                     matched_markers=matched,
@@ -744,6 +764,7 @@ class BiomechanicalApp:
             angs = compute_all_joint_angles(joints)
             for name, _ in PLOT_ANGLE_SERIES:
                 self.angle_series[name].append(float(angs.get(name, np.nan)))
+        self._sync_trajectory_and_angle_artists()
 
     def on_processing_params_changed(self) -> None:
         """Re-segment and re-triangulate current stereo images using updated HSV Sat Min."""
@@ -852,14 +873,20 @@ class BiomechanicalApp:
         self.refresh_all_views()
 
     def _on_frame_slider(self, raw_value: str) -> None:
-        """Handle interactive dragging of the frame timeline slider."""
+        """Coalesce rapid slider drag events so scrubbing stays responsive."""
         if self._updating_slider or not self.frames:
             return
-        idx = int(round(float(raw_value)))
+        idx = int(np.clip(int(round(float(raw_value))), 0, len(self.frames) - 1))
         if idx != self.current_frame:
             self.stop_playback()
-            self.current_frame = int(np.clip(idx, 0, len(self.frames) - 1))
+            self.current_frame = idx
             self.pending_uv1 = None
+            if self._slider_after_id is None:
+                self._slider_after_id = self.root.after(12, self._flush_slider_frame)
+
+    def _flush_slider_frame(self) -> None:
+        self._slider_after_id = None
+        if not self._closed and self.frames:
             self.refresh_all_views()
 
     def prompt_load_stereo_pair(self) -> None:
@@ -1124,9 +1151,10 @@ class BiomechanicalApp:
         self._draw_image_on_canvas(2, self.cam2_canvas, img2)
 
     def _refresh_plots_only(self) -> None:
-        """Refresh Matplotlib 3D skeleton and 2D angle plots."""
+        """Refresh Matplotlib 3D skeleton, trajectory visibility, and 2D angle plots."""
         if not self.frames or self._closed:
             return
+        self._sync_trajectory_and_angle_artists()
         joints = self.effective_frames_3d[self.current_frame]
         self._update_3d_skeleton_plot(joints)
         self._update_joint_angles_plot()
@@ -1157,27 +1185,30 @@ class BiomechanicalApp:
         """Produce Camera 1 and Camera 2 BGR images for the selected visualization stage."""
         rec = self.frames[frame_idx]
         stage = self.stage_var.get()
-        sat_min = self._safe_sat_min()
 
         if stage == "Raw Camera Views":
-            vis1, vis2 = rec.cam1_bgr.copy(), rec.cam2_bgr.copy()
+            vis1, vis2 = rec.cam1_bgr, rec.cam2_bgr
         elif stage == "Epipolar Correspondences":
             vis1, vis2 = _render_epipolar_correspondences(self.rig, rec, self.effective_frames_3d[frame_idx])
+        elif stage == "HSV Threshold Mask":
+            vis1 = cv2.cvtColor(rec.hsv_mask_cam1, cv2.COLOR_GRAY2BGR)
+            vis2 = cv2.cvtColor(rec.hsv_mask_cam2, cv2.COLOR_GRAY2BGR)
+        elif stage == "Morphological Mask":
+            vis1 = cv2.cvtColor(rec.cleaned_mask_cam1, cv2.COLOR_GRAY2BGR)
+            vis2 = cv2.cvtColor(rec.cleaned_mask_cam2, cv2.COLOR_GRAY2BGR)
         else:
-            res1: MarkerDetectionResult = detect_joint_markers(rec.cam1_bgr, sat_min=sat_min)
-            res2: MarkerDetectionResult = detect_joint_markers(rec.cam2_bgr, sat_min=sat_min)
-            if stage == "HSV Threshold Mask":
-                vis1 = cv2.cvtColor(res1.hsv_mask, cv2.COLOR_GRAY2BGR)
-                vis2 = cv2.cvtColor(res2.hsv_mask, cv2.COLOR_GRAY2BGR)
-            elif stage == "Morphological Mask":
-                vis1 = cv2.cvtColor(res1.cleaned_mask, cv2.COLOR_GRAY2BGR)
-                vis2 = cv2.cvtColor(res2.cleaned_mask, cv2.COLOR_GRAY2BGR)
-            else:
-                vis1, vis2 = res1.annotated_bgr, res2.annotated_bgr
+            vis1, vis2 = rec.annotated_cam1, rec.annotated_cam2
 
         frame_overrides = self.manual_overrides.get(frame_idx, {})
         if frame_overrides or self.pending_uv1 is not None:
-            vis1, vis2 = _overlay_manual_digitize(vis1, vis2, self.rig, frame_overrides, self.pending_uv1, self.pending_joint)
+            vis1, vis2 = _overlay_manual_digitize(
+                vis1.copy(),
+                vis2.copy(),
+                self.rig,
+                frame_overrides,
+                self.pending_uv1,
+                self.pending_joint,
+            )
         return vis1, vis2
 
     def _draw_image_on_canvas(self, cam_index: int, canvas: tk.Canvas, img_bgr: np.ndarray) -> None:
@@ -1196,24 +1227,23 @@ class BiomechanicalApp:
         pad_y = (ch - disp_h) // 2
         self._transforms[cam_index] = CanvasTransform(img_w=img_w, img_h=img_h, disp_w=disp_w, disp_h=disp_h, pad_x=pad_x, pad_y=pad_y)
 
-        rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-        pil_img = Image.fromarray(rgb).resize((disp_w, disp_h), Image.Resampling.BILINEAR)
-        photo = ImageTk.PhotoImage(pil_img, master=self.root)
+        resized_bgr = cv2.resize(img_bgr, (disp_w, disp_h), interpolation=cv2.INTER_LINEAR)
+        rgb = cv2.cvtColor(resized_bgr, cv2.COLOR_BGR2RGB)
+        photo = ImageTk.PhotoImage(Image.fromarray(rgb), master=self.root)
         if cam_index == 1:
             self._photo_cam1 = photo
         else:
             self._photo_cam2 = photo
 
-        canvas.delete("all")
-        canvas.create_image(pad_x, pad_y, anchor=tk.NW, image=photo)
+        item_id = self._canvas_img_ids[cam_index]
+        if item_id is None:
+            self._canvas_img_ids[cam_index] = canvas.create_image(pad_x, pad_y, anchor=tk.NW, image=photo)
+        else:
+            canvas.coords(item_id, pad_x, pad_y)
+            canvas.itemconfigure(item_id, image=photo)
 
-    def _update_3d_skeleton_plot(self, joints_3d: dict[str, np.ndarray]) -> None:
-        """Render rotatable 3D skeleton, CoM diamond, and optional 3D motion trajectories."""
-        elev = float(self.ax3d.elev) if self._view_initialized else 18.0
-        azim = float(self.ax3d.azim) if self._view_initialized else -62.0
-        self._view_initialized = True
-
-        self.ax3d.cla()
+    def _init_plot_artists(self) -> None:
+        """Create persistent 3D and 2D Matplotlib artists once so frame updates avoid cla()."""
         self.ax3d.set_facecolor("#f8fafc")
         self.ax3d.set_xlim(-0.8, 0.8)
         self.ax3d.set_ylim(-0.8, 0.8)
@@ -1223,55 +1253,122 @@ class BiomechanicalApp:
         self.ax3d.set_ylabel("Y [m]", fontsize=8, labelpad=2)
         self.ax3d.set_zlabel("Z [m]", fontsize=8, labelpad=2)
         self.ax3d.tick_params(labelsize=7)
+        self.ax3d.view_init(elev=18.0, azim=-62.0)
 
-        for j_a, j_b in SKELETON_EDGES:
-            if j_a in joints_3d and j_b in joints_3d:
-                pa, pb = joints_3d[j_a], joints_3d[j_b]
-                self.ax3d.plot([pa[0], pb[0]], [pa[1], pb[1]], [pa[2], pb[2]], color="#334155", linewidth=2.3, zorder=3)
+        self._edge_lines = [
+            self.ax3d.plot([], [], [], color="#334155", linewidth=2.3, zorder=3)[0]
+            for _ in SKELETON_EDGES
+        ]
+        self._group_point_lines: dict[str, Any] = {}
+        for grp, hex_col in (("right", "#dc2626"), ("left", "#0284c7"), ("center", "#16a34a"), ("extra", "#9333ea")):
+            line_pts = self.ax3d.plot(
+                [],
+                [],
+                [],
+                linestyle="None",
+                marker="o",
+                markersize=5.8,
+                markerfacecolor=hex_col,
+                markeredgecolor="#0f172a",
+                markeredgewidth=0.6,
+                zorder=5,
+            )[0]
+            self._group_point_lines[grp] = line_pts
 
-        for name, pt in joints_3d.items():
-            grp = JOINT_GROUPS.get(name, "")
-            color = GROUP_PLOT_HEX.get(grp, "#9333ea")
-            self.ax3d.scatter([pt[0]], [pt[1]], [pt[2]], c=color, s=34, edgecolors="#0f172a", linewidths=0.6, depthshade=False, zorder=5)
+        self._com_point_line = self.ax3d.plot(
+            [],
+            [],
+            [],
+            linestyle="None",
+            marker="D",
+            markersize=7.5,
+            markerfacecolor="#f59e0b",
+            markeredgecolor="#111827",
+            markeredgewidth=0.9,
+            label="CoM",
+            zorder=6,
+        )[0]
+        self._com_drop_line = self.ax3d.plot([], [], [], color="#d97706", linestyle=":", linewidth=1.1)[0]
+        self._trace_lines: dict[str, Any] = {
+            tr_joint: self.ax3d.plot([], [], [], color=tr_color, linewidth=1.2, alpha=0.65, label=f"{tr_joint} trace")[0]
+            for tr_joint, tr_color in TRACE_JOINTS_COLORS
+        }
+        self.ax3d.legend(loc="upper right", fontsize=7, framealpha=0.85)
 
-        if joints_3d:
-            com = compute_center_of_mass(joints_3d)
-            self.ax3d.scatter([com[0]], [com[1]], [com[2]], c="#f59e0b", marker="D", s=68, edgecolors="#111827", linewidths=0.9, depthshade=False, label="CoM", zorder=6)
-            self.ax3d.plot([com[0], com[0]], [com[1], com[1]], [0.0, com[2]], color="#d97706", linestyle=":", linewidth=1.1)
-
-        if self.show_trace_var.get() and len(self.effective_frames_3d) > 1:
-            for tr_joint, tr_color in TRACE_JOINTS_COLORS:
-                pts = np.array([f[tr_joint] for f in self.effective_frames_3d if tr_joint in f], dtype=float)
-                if len(pts) > 1:
-                    self.ax3d.plot(pts[:, 0], pts[:, 1], pts[:, 2], color=tr_color, linewidth=1.2, alpha=0.65, label=f"{tr_joint} trace")
-
-        self.ax3d.view_init(elev=elev, azim=azim)
-        if joints_3d:
-            self.ax3d.legend(loc="upper right", fontsize=7, framealpha=0.85)
-
-    def _update_joint_angles_plot(self) -> None:
-        """Plot 3D joint angles over sequence frames with a vertical current-frame cursor."""
-        self.ax2d.cla()
         self.ax2d.set_facecolor("#ffffff")
-        n_frames = len(self.effective_frames_3d)
-        xs = np.arange(n_frames, dtype=float)
-
-        for joint_name, hex_color in PLOT_ANGLE_SERIES:
-            ys = np.asarray(self.angle_series.get(joint_name, []), dtype=float)
-            if len(ys) == n_frames and n_frames > 0:
-                if n_frames == 1:
-                    self.ax2d.plot(xs, ys, marker="o", markersize=5, color=hex_color, label=joint_name)
-                else:
-                    self.ax2d.plot(xs, ys, linewidth=1.6, color=hex_color, label=joint_name)
-
-        self.ax2d.axvline(self.current_frame, color="#0f172a", linestyle="--", linewidth=1.3)
-        self.ax2d.set_xlim(-0.5, 0.5) if n_frames <= 1 else self.ax2d.set_xlim(0, n_frames - 1)
         self.ax2d.set_ylim(40.0, 185.0)
         self.ax2d.set_xlabel("Frame", fontsize=8)
         self.ax2d.set_ylabel("Angle [deg]", fontsize=8)
         self.ax2d.tick_params(labelsize=7)
         self.ax2d.grid(True, linestyle=":", alpha=0.45)
+        self._angle_lines: dict[str, Any] = {
+            joint_name: self.ax2d.plot([], [], linewidth=1.6, color=hex_color, label=joint_name)[0]
+            for joint_name, hex_color in PLOT_ANGLE_SERIES
+        }
+        self._cursor_line = self.ax2d.axvline(0, color="#0f172a", linestyle="--", linewidth=1.3)
         self.ax2d.legend(loc="lower right", ncol=4, fontsize=7, framealpha=0.88)
+
+    def _sync_trajectory_and_angle_artists(self) -> None:
+        """Update static sequence-wide 3D trace lines and 2D angle curves when sequence changes."""
+        show_traces = self.show_trace_var.get() and len(self.effective_frames_3d) > 1
+        for tr_joint, line_3d in self._trace_lines.items():
+            if show_traces:
+                pts = np.array([f[tr_joint] for f in self.effective_frames_3d if tr_joint in f], dtype=float)
+                if len(pts) > 1:
+                    line_3d.set_data_3d(pts[:, 0], pts[:, 1], pts[:, 2])
+                    line_3d.set_visible(True)
+                    continue
+            line_3d.set_data_3d([], [], [])
+            line_3d.set_visible(False)
+
+        n_frames = len(self.effective_frames_3d)
+        xs = np.arange(n_frames, dtype=float)
+        marker_style = "o" if n_frames == 1 else ""
+        for joint_name, line_2d in self._angle_lines.items():
+            ys = np.asarray(self.angle_series.get(joint_name, []), dtype=float)
+            if len(ys) == n_frames and n_frames > 0:
+                line_2d.set_data(xs, ys)
+                line_2d.set_marker(marker_style)
+                line_2d.set_markersize(5.0 if n_frames == 1 else 0.0)
+            else:
+                line_2d.set_data([], [])
+        self.ax2d.set_xlim(-0.5, 0.5) if n_frames <= 1 else self.ax2d.set_xlim(0, n_frames - 1)
+
+    def _update_3d_skeleton_plot(self, joints_3d: dict[str, np.ndarray]) -> None:
+        """Update persistent 3D skeleton, joint marker groups, and CoM artists in place."""
+        for edge_idx, (j_a, j_b) in enumerate(SKELETON_EDGES):
+            line_3d = self._edge_lines[edge_idx]
+            if j_a in joints_3d and j_b in joints_3d:
+                pa, pb = joints_3d[j_a], joints_3d[j_b]
+                line_3d.set_data_3d([pa[0], pb[0]], [pa[1], pb[1]], [pa[2], pb[2]])
+            else:
+                line_3d.set_data_3d([], [], [])
+
+        grouped_pts: dict[str, list[np.ndarray]] = {"right": [], "left": [], "center": [], "extra": []}
+        for name, pt in joints_3d.items():
+            grp = JOINT_GROUPS.get(name, "extra")
+            grouped_pts[grp if grp in grouped_pts else "extra"].append(pt)
+
+        for grp, line_pts in self._group_point_lines.items():
+            pts_list = grouped_pts[grp]
+            if pts_list:
+                arr = np.asarray(pts_list, dtype=float)
+                line_pts.set_data_3d(arr[:, 0], arr[:, 1], arr[:, 2])
+            else:
+                line_pts.set_data_3d([], [], [])
+
+        if joints_3d:
+            com = compute_center_of_mass(joints_3d)
+            self._com_point_line.set_data_3d([com[0]], [com[1]], [com[2]])
+            self._com_drop_line.set_data_3d([com[0], com[0]], [com[1], com[1]], [0.0, com[2]])
+        else:
+            self._com_point_line.set_data_3d([], [], [])
+            self._com_drop_line.set_data_3d([], [], [])
+
+    def _update_joint_angles_plot(self) -> None:
+        """Move current-frame cursor line in place without clearing 2D axes."""
+        x = float(self.current_frame)
+        self._cursor_line.set_xdata([x, x])
 
     def _update_metrics_and_table(
         self,
@@ -1302,23 +1399,32 @@ class BiomechanicalApp:
         self.hip_angle_var.set(f"{fmt_ang('R_Hip')} / {fmt_ang('L_Hip')}")
         self.elbow_angle_var.set(f"{fmt_ang('R_Elbow')} / {fmt_ang('L_Elbow')}")
 
-        self.tree.delete(*self.tree.get_children())
-        ordered_names = list(JOINT_NAMES) + sorted(k for k in joints_3d if k not in JOINT_GROUPS)
-        for name in ordered_names:
+        ordered_names = list(JOINT_NAMES) + sorted(k for k in joints_3d if k not in JOINT_GROUPS) + ["CoM"]
+        if ordered_names != self._tree_row_names:
+            self.tree.delete(*self.tree.get_children())
+            self._tree_row_names = list(ordered_names)
+            self._tree_row_ids = {
+                row_name: self.tree.insert("", tk.END, values=(row_name, "--", "--", "--", "--"))
+                for row_name in ordered_names
+            }
+
+        for name in ordered_names[:-1]:
+            iid = self._tree_row_ids[name]
             if name in joints_3d:
                 pt = joints_3d[name]
                 err = reproj_errors.get(name, 0.0)
-                self.tree.insert("", tk.END, values=(name, f"{pt[0]:+.3f}", f"{pt[1]:+.3f}", f"{pt[2]:+.3f}", f"{err:.2f}"))
+                self.tree.item(iid, values=(name, f"{pt[0]:+.3f}", f"{pt[1]:+.3f}", f"{pt[2]:+.3f}", f"{err:.2f}"))
             else:
-                self.tree.insert("", tk.END, values=(name, "--", "--", "--", "--"))
+                self.tree.item(iid, values=(name, "--", "--", "--", "--"))
 
+        com_iid = self._tree_row_ids["CoM"]
         if joints_3d:
             com = compute_center_of_mass(joints_3d)
             self.com_metric_var.set(f"({com[0]:+.3f}, {com[1]:+.3f}, {com[2]:+.3f}) m")
-            self.tree.insert("", tk.END, values=("CoM", f"{com[0]:+.3f}", f"{com[1]:+.3f}", f"{com[2]:+.3f}", f"{mean_err:.2f}"))
+            self.tree.item(com_iid, values=("CoM", f"{com[0]:+.3f}", f"{com[1]:+.3f}", f"{com[2]:+.3f}", f"{mean_err:.2f}"))
         else:
             self.com_metric_var.set("N/A")
-            self.tree.insert("", tk.END, values=("CoM", "--", "--", "--", "--"))
+            self.tree.item(com_iid, values=("CoM", "--", "--", "--", "--"))
 
     def _cleanup_resources(self) -> None:
         """Cancel active Tk timers and release Matplotlib figure resources."""
@@ -1332,6 +1438,12 @@ class BiomechanicalApp:
             except tk.TclError:
                 pass
             self._resize_after_id = None
+        if self._slider_after_id is not None:
+            try:
+                self.root.after_cancel(self._slider_after_id)
+            except tk.TclError:
+                pass
+            self._slider_after_id = None
         self.figure.clear()
 
     def _on_root_destroy(self, event: Any) -> None:

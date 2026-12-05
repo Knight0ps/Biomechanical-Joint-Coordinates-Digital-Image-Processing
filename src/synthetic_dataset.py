@@ -272,22 +272,24 @@ def generate_motion_sequence_3d(
 def _draw_floor_grid(img: np.ndarray, cam: CameraModel) -> None:
     """Project and draw a low-saturation 3D perspective studio floor grid at Z = 0."""
     coords = np.linspace(-1.2, 1.2, 9)
-    samples = np.linspace(-1.2, 1.2, 17)
-
-    lines_3d: list[np.ndarray] = []
+    seg_starts: list[list[float]] = []
+    seg_ends: list[list[float]] = []
     for x_val in coords:
-        lines_3d.append(np.column_stack([np.full_like(samples, x_val), samples, np.zeros_like(samples)]))
+        seg_starts.append([float(x_val), -1.2, 0.0])
+        seg_ends.append([float(x_val), 1.2, 0.0])
     for y_val in coords:
-        lines_3d.append(np.column_stack([samples, np.full_like(samples, y_val), np.zeros_like(samples)]))
+        seg_starts.append([-1.2, float(y_val), 0.0])
+        seg_ends.append([1.2, float(y_val), 0.0])
 
-    for pts_3d in lines_3d:
-        cam_pts = np.asarray(cam.world_to_camera(pts_3d), dtype=float)
-        uv_pts = np.asarray(cam.project(pts_3d), dtype=float)
-        for k in range(len(pts_3d) - 1):
-            if cam_pts[k, 2] > 0.20 and cam_pts[k + 1, 2] > 0.20:
-                p1 = (int(round(uv_pts[k, 0])), int(round(uv_pts[k, 1])))
-                p2 = (int(round(uv_pts[k + 1, 0])), int(round(uv_pts[k + 1, 1])))
-                cv2.line(img, p1, p2, _GRID_BGR, 1, lineType=cv2.LINE_AA)
+    all_pts = np.array(seg_starts + seg_ends, dtype=np.float64)
+    cam_pts = cam.world_to_camera(all_pts)
+    uv_pts = cam.project(all_pts)
+    n_lines = len(seg_starts)
+    for k in range(n_lines):
+        if cam_pts[k, 2] > 0.20 and cam_pts[k + n_lines, 2] > 0.20:
+            p1 = (int(round(uv_pts[k, 0])), int(round(uv_pts[k, 1])))
+            p2 = (int(round(uv_pts[k + n_lines, 0])), int(round(uv_pts[k + n_lines, 1])))
+            cv2.line(img, p1, p2, _GRID_BGR, 1, lineType=cv2.LINE_AA)
 
 
 def _render_single_camera(

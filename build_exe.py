@@ -26,6 +26,7 @@ def build_executable() -> None:
         "--noconfirm",
         "--clean",
         "--onefile",
+        "--noupx",
         "--windowed",
         "--name",
         APP_NAME,
